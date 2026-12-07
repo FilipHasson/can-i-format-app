@@ -121,6 +121,19 @@ const HASH_SAMPLE_BYTES = 128 * 1024;
 const MAX_CAPTURE_CANDIDATES = 64;
 
 /**
+ * Whether a library file carries the card file's name, as it is now or as it
+ * was before an import renamed it.
+ *
+ * Lightroom adds "-2", "-3" when a file of the same name is already where it
+ * puts one — a cloud sync into one flat folder does this to every name the
+ * camera's counter has used before — so that suffix is not a different name.
+ */
+function namesAgree(candidate: { stem: string; orig_stem: string | null }, stem: string): boolean {
+  const unsuffixed = (s: string) => s.replace(/-d+$/, "");
+  return [candidate.stem, candidate.orig_stem].some((s) => s !== null && (s === stem || unsuffixed(s) === stem));
+}
+
+/**
  * What a same-name, same-size library row is worth.
  *
  * Cameras restart their counters, and a body's raws sit in a narrow band of
@@ -378,7 +391,7 @@ export class Matcher {
     return this.#db.allAs<CandidateRow>(
       `SELECT ${CANDIDATE_COLUMNS} FROM entry e JOIN directory d ON d.id = e.dir_id
         WHERE e.library_id = ? AND e.captured_at = ? AND e.present = 1
-        ORDER BY CASE WHEN e.stem = ? OR e.orig_stem = ? THEN 1 ELSE 0 END DESC,
+        ORDER BY CASE WHEN e.stem = ? OR e.orig_stem = ? OR e.stem GLOB ? THEN 1 ELSE 0 END DESC,
                  CASE WHEN e.ext = ? THEN 1 ELSE 0 END DESC,
                  e.id
         LIMIT ?`,
@@ -386,6 +399,7 @@ export class Matcher {
       capturedAt,
       stem,
       stem,
+      `${stem}-[0-9]*`,
       ext,
       MAX_CAPTURE_CANDIDATES + 1,
     );
@@ -674,8 +688,7 @@ export class Matcher {
   #cameraAgrees(candidate: CandidateRow, file: CardFile): boolean {
     if (sameCamera(candidate.camera_key, file.meta.cameraKey)) return true;
     if (candidate.camera_key === null || file.meta.cameraKey === null) {
-      const stem = stemOf(file.name);
-      return candidate.stem === stem || candidate.orig_stem === stem;
+      return namesAgree(candidate, stemOf(file.name));
     }
     return false;
   }
@@ -807,6 +820,16 @@ export class Matcher {
     const heartbeat = new Heartbeat();
     let done = 0;
 
+    // How many card frames each body took in each second. A camera shooting a
+    // burst can take dozens, and they share a capture time to the second; only
+    // their filenames tell them apart.
+    const perSecond = new Map<string, number>();
+    for (const v of verdicts) {
+      if (v.file.meta.capturedAt === null) continue;
+      const key = `${v.file.meta.cameraKey ?? ""}@${v.file.meta.capturedAt}`;
+      perSecond.set(key, (perSecond.get(key) ?? 0) + 1);
+    }
+
     for (const verdict of verdicts) {
       if (options.signal?.aborted) throw new DOMException("Scan aborted", "AbortError");
       done++;
@@ -834,12 +857,19 @@ export class Matcher {
         ).filter((c) => this.#cameraAgrees(c, verdict.file));
         if (candidates.length === 0) continue;
 
-        // A burst can put several frames in the same second on the same body,
-        // so prefer the candidate that also agrees on name, then on format.
+        // Prefer the candidate that agrees on name, then on format.
         const score = (c: CandidateRow): number =>
-          (c.stem === stem || c.orig_stem === stem ? 2 : 0) +
-          (c.ext === verdict.file.ext ? 1 : 0);
+          (namesAgree(c, stem) ? 2 : 0) + (c.ext === verdict.file.ext ? 1 : 0);
         const best = candidates.reduce((a, b) => (score(b) > score(a) ? b : a));
+
+        // A different name is only overlooked when nothing else could be meant:
+        // one frame on the card in that second, one in the library. In a burst
+        // every frame has its own name, and one imported frame claiming the
+        // rest of its second would clear a card of photos no library holds.
+        if (!namesAgree(best, stem)) {
+          const onCard = perSecond.get(`${verdict.file.meta.cameraKey ?? ""}@${captured}`) ?? 0;
+          if (onCard > 1 || candidates.length > 1) continue;
+        }
 
         verdict.matches[lib.key] = {
           tier: "strong",

@@ -232,6 +232,76 @@ describe("a catalog Lightroom changes after it was indexed", () => {
   });
 });
 
+describe("a burst, with one frame of it imported", () => {
+  // A fast body takes dozens of frames in one second, and capture times are
+  // kept to the second. Every frame still has its own name, and the one that
+  // was imported must not clear the rest.
+  const BURST = ["A9304291", "A9304292", "A9304293"];
+  const SECOND = { exif: "2026:11:28 10:21:25", iso: "2026-11-28T10:21:25" };
+  let burstCard: string;
+  let result: ScanResult;
+
+  const scanBurst = async (key: string, files: CatalogFile[], cardDir: string) => {
+    const catalog = path.join(tmp, `${key}.lrcat`);
+    writeCatalog(catalog, { rootPath: library.split(path.sep).join("/"), files });
+    const lib = defaultLibrary({ path: catalog, key, label: key, kind: "lightroom" });
+    const config: AppConfig = { ...defaultConfig(), setupComplete: true, rule: key, libraries: [lib] };
+    return scanCard(db, config, cardDir);
+  };
+  const frameNamed = (scan: ScanResult, name: string) =>
+    getScanFiles(db, scan.scanId, { dir: CARD_DIR, recursive: true }).files.find((f) => f.name === `${name}.ARW`);
+
+  before(async () => {
+    burstCard = path.join(tmp, "burst-card");
+    await fs.mkdir(path.join(burstCard, ...CARD_DIR.split("/")), { recursive: true });
+    for (const [i, name] of BURST.entries()) {
+      const bytes = buildJpegWithExif({ make: "SONY", model: "ILCE-9M3", dateTimeOriginal: SECOND.exif }, 50_000 + i, 40 + i);
+      await fs.writeFile(path.join(burstCard, ...CARD_DIR.split("/"), `${name}.ARW`), bytes);
+    }
+    result = await scanBurst(
+      "catburst",
+      [{
+        pathFromRoot: "2026/11-28-2026/",
+        baseName: BURST[1]!,
+        extension: "ARW",
+        originalFilename: `${BURST[1]}.ARW`,
+        captureTime: `${SECOND.iso}.250`,
+        cameraModel: "ILCE-9M3",
+      }],
+      burstCard,
+    );
+  });
+
+  test("clears that frame", () => {
+    assert.equal(frameNamed(result, BURST[1]!)?.satisfied, true);
+  });
+
+  test("and not the frames either side of it, though they share its second", () => {
+    assert.equal(frameNamed(result, BURST[0]!)?.satisfied, false);
+    assert.equal(frameNamed(result, BURST[2]!)?.satisfied, false);
+    assert.equal(result.verdict.blocked, 2);
+  });
+
+  test("a lone frame renamed with no record of its old name still matches", async () => {
+    const loneCard = path.join(tmp, "lone-card");
+    await fs.mkdir(path.join(loneCard, ...CARD_DIR.split("/")), { recursive: true });
+    const bytes = buildJpegWithExif({ make: "SONY", model: "ILCE-9M3", dateTimeOriginal: SECOND.exif }, 50_000, 40);
+    await fs.writeFile(path.join(loneCard, ...CARD_DIR.split("/"), `${BURST[0]}.ARW`), bytes);
+    const scan = await scanBurst(
+      "catlone",
+      [{
+        pathFromRoot: "2026/renamed/",
+        baseName: "Lighthouse at dawn",
+        extension: "ARW",
+        captureTime: `${SECOND.iso}.250`,
+        cameraModel: "ILCE-9M3",
+      }],
+      loneCard,
+    );
+    assert.equal(scan.verdict.blocked, 0);
+  });
+});
+
 describe("a catalog holding a different shoot with the same filenames", () => {
   test("does not clear the card", async () => {
     // Camera counters repeat. A catalog entry with the same name but another
