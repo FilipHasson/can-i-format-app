@@ -4,10 +4,12 @@ import type { AppConfig } from "../core/config.ts";
 import { classify, isRequired } from "../core/media.ts";
 import { EMPTY_META, readCaptureMeta } from "../core/metadata.ts";
 import type { RateUnit } from "../core/rate.ts";
-import type { Phase } from "../core/phases.ts";
+import { PhaseTracker, type Phase } from "../core/phases.ts";
 import { extOf, joinPath, normPath } from "../core/paths.ts";
 import { pool, IO_CONCURRENCY } from "../core/pool.ts";
 import { walk } from "../index/walk.ts";
+import { changedCatalogs, indexLibrary, indexStage, indexStages } from "../index/library.ts";
+import type { IndexProgress } from "../index/types.ts";
 import { Matcher, type CardFile, type FileVerdict, type MatchProgress } from "./match.ts";
 import { buildRollup, type CardVerdict, type DirNode, type ScanFileRecord } from "./verdict.ts";
 
@@ -23,15 +25,17 @@ import { buildRollup, type CardVerdict, type DirNode, type ScanFileRecord } from
  * reports; formatting stays a deliberate act performed elsewhere.
  */
 
-export type ScanPhase = "walking" | "reading" | "matching" | "saving" | "done";
+export type ScanPhase = "catalogs" | "walking" | "reading" | "matching" | "saving" | "done";
 
 /**
  * The stages a person sees: one segment of the progress bar each. They are
  * coarser than the steps that report — the matcher alone runs several passes —
  * and the last two are only reached when cheaper evidence ran out, so most
- * scans finish with them marked as not needed.
+ * scans finish with them marked as not needed. The first only runs when
+ * Lightroom has changed a catalog since it was last read.
  */
 export const SCAN_STAGES = [
+  { key: "catalogs", label: "Re-read catalogs" },
   { key: "card", label: "Find files" },
   { key: "capture", label: "Read capture times" },
   { key: "compare", label: "Compare" },
@@ -62,6 +66,8 @@ export interface ScanProgress {
   stage?: ScanStage;
   /** False when done/total count something other than the stage's own work. */
   counts?: boolean;
+  /** How far through the stage, for one made of steps that each count from zero. */
+  within?: number;
   message: string;
   done: number;
   total: number;
@@ -110,6 +116,16 @@ function relativeTo(root: string, absolute: string): string {
   return rest.replace(/^\/+/, "");
 }
 
+/** A catalog's re-read, as a sentence for the banner. */
+function catalogMessage(label: string, p: IndexProgress): string {
+  if (p.message) return p.message;
+  if (p.phase === "copying-catalog") return `Copying ${label}, so Lightroom can stay open`;
+  if (p.phase === "reading-catalog" && p.total) {
+    return `Reading ${label} — ${p.files.toLocaleString()} of ${p.total.toLocaleString()} files`;
+  }
+  return `Reading ${label}`;
+}
+
 export async function scanCard(
   db: Db,
   config: AppConfig,
@@ -123,6 +139,46 @@ export async function scanCard(
 
   if (config.rule.trim() === "") {
     throw new Error("No rule configured — set up at least one library first.");
+  }
+
+  // ---- Re-read catalogs Lightroom has changed ---------------------------
+  // Photos synced down from Lightroom's cloud, or imported in Lightroom since
+  // the last index, are in the catalog but not in the index. Matched against
+  // the index alone, they read as missing and an import copies them twice.
+  const stale = await changedCatalogs(db, config);
+  for (const [position, lib] of stale.entries()) {
+    if (options.signal?.aborted) throw new DOMException("Scan aborted", "AbortError");
+    // Each catalog an equal share of the stage, filled by its own progress, so
+    // a second catalog counting from zero does not stall the bar.
+    const steps = new PhaseTracker(indexStages(lib));
+    const share = (overall: number) => (position + overall) / stale.length;
+    options.onProgress?.({
+      phase: "catalogs",
+      stage: "catalogs",
+      within: share(0),
+      message: `Lightroom has changed ${lib.label} since it was last read — reading it again`,
+      done: 0,
+      total: 0,
+    });
+    await indexLibrary(db, lib, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      onProgress: (p) => {
+        const step = indexStage(p.phase);
+        options.onProgress?.({
+          phase: "catalogs",
+          stage: "catalogs",
+          within: share(
+            (step === undefined
+              ? steps.state()
+              : steps.update({ phase: step, ...(p.total ? { done: p.done ?? p.files, total: p.total } : {}) })
+            ).overall,
+          ),
+          message: catalogMessage(lib.label, p),
+          done: p.done ?? p.files,
+          total: p.total ?? 0,
+        });
+      },
+    });
   }
 
   // ---- Walk the card ----------------------------------------------------

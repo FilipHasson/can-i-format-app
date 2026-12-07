@@ -159,6 +159,79 @@ describe("a catalog whose files are not on this machine", () => {
   });
 });
 
+describe("a catalog Lightroom changes after it was indexed", () => {
+  // Lightroom syncing photos down from its cloud: they land in the catalog
+  // under a sync folder of their own, renamed "-2" where that folder already
+  // held an older frame of the same name. The card was indexed before the
+  // sync, so the index has never heard of them.
+  const catalog = () => path.join(tmp, "synced.lrcat");
+  const config = (): AppConfig => {
+    const lib = defaultLibrary({ path: catalog(), key: "catsynced", label: "Synced", kind: "lightroom" });
+    return { ...defaultConfig(), setupComplete: true, rule: "catsynced", libraries: [lib] };
+  };
+  const identity = (f: (typeof FRAMES)[number]) => ({ captureTime: `${f.iso}.412`, cameraModel: "Canon EOS R5" });
+  const root = () => library.split(path.sep).join("/");
+  const stages = (progress: Array<{ stage?: string }>) => new Set(progress.map((p) => p.stage));
+
+  let result: ScanResult;
+  let progress: Array<{ stage?: string }>;
+
+  before(async () => {
+    writeCatalog(catalog(), { rootPath: root(), files: [{ ...entry(FRAMES[0]!), ...identity(FRAMES[0]!) }] });
+    await indexLibrary(db, config().libraries[0]!);
+
+    await fs.rm(catalog());
+    writeCatalog(catalog(), {
+      rootPath: root(),
+      files: [
+        { ...entry(FRAMES[0]!), ...identity(FRAMES[0]!) },
+        ...FRAMES.slice(1).map((f) => ({
+          pathFromRoot: "Lightroom Cloud Sync/",
+          baseName: `${f.name}-2`,
+          extension: "CR2",
+          originalFilename: `${f.name}-2.CR2`,
+          ...identity(f),
+        })),
+      ],
+    });
+    // Written after it was read, however coarse the clock.
+    const readAt = db.getLibrary("catsynced")!.last_indexed_at!;
+    await fs.utimes(catalog(), new Date(readAt + 1000), new Date(readAt + 1000));
+
+    progress = [];
+    result = await scanCard(db, config(), card, { label: "synced", onProgress: (p) => progress.push(p) });
+  });
+
+  test("is read again before the card is compared", () => {
+    assert.ok(stages(progress).has("catalogs"));
+  });
+
+  test("so the synced photos count, though Lightroom renamed them", () => {
+    assert.equal(result.verdict.blocked, 0);
+    const files = getScanFiles(db, result.scanId, { dir: CARD_DIR, recursive: true }).files;
+    const synced = files.find((f) => f.name === `${FRAMES[2]!.name}.CR2`);
+    assert.ok(synced);
+    assert.equal(synced.matches.catsynced?.reason, "same capture time and camera");
+  });
+
+  test("and is not read again while it stays the same", async () => {
+    const past = new Date(Date.now() - 60_000);
+    await fs.utimes(catalog(), past, past);
+    const again: Array<{ stage?: string }> = [];
+    await scanCard(db, config(), card, { label: "synced", onProgress: (p) => again.push(p) });
+    assert.ok(!stages(again).has("catalogs"));
+  });
+
+  test("a catalog never indexed at all is read before the scan", async () => {
+    const fresh = path.join(tmp, "fresh.lrcat");
+    writeCatalog(fresh, { rootPath: root(), files: FRAMES.map((f) => ({ ...entry(f), ...identity(f) })) });
+    const lib = defaultLibrary({ path: fresh, key: "catfresh", label: "Fresh", kind: "lightroom" });
+    const config: AppConfig = { ...defaultConfig(), setupComplete: true, rule: "catfresh", libraries: [lib] };
+    const scan = await scanCard(db, config, card);
+    assert.equal(scan.verdict.blocked, 0);
+  });
+});
+
 describe("a catalog holding a different shoot with the same filenames", () => {
   test("does not clear the card", async () => {
     // Camera counters repeat. A catalog entry with the same name but another
