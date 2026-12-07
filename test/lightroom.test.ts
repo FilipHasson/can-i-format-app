@@ -159,6 +159,178 @@ describe("a catalog whose files are not on this machine", () => {
   });
 });
 
+describe("the compare stage of the bar", () => {
+  // Each of the matcher's passes counts the card from zero. Measured as one
+  // count, a quick first pass filled the stage and the slow one after it sat
+  // underneath, holding the bar still near the end of "compare" for a minute.
+  test("gives each pass its own share, so a later pass moves the bar", async () => {
+    const catalog = path.join(tmp, "bar.lrcat");
+    writeCatalog(catalog, {
+      rootPath: library.split(path.sep).join("/"),
+      files: FRAMES.map((f) => ({ ...entry(f), captureTime: f.iso, cameraModel: "Canon EOS R5" })),
+    });
+    const lib = defaultLibrary({ path: catalog, key: "catbar", label: "Bar", kind: "lightroom" });
+    const config: AppConfig = { ...defaultConfig(), setupComplete: true, rule: "catbar", libraries: [lib] };
+    const reports: Array<{ message: string; within: number }> = [];
+    await scanCard(db, config, card, {
+      onProgress: (p) => {
+        if (p.stage === "compare" && p.within !== undefined) reports.push({ message: p.message, within: p.within });
+      },
+    });
+
+    const within = reports.map((r) => r.within);
+    assert.deepEqual(within, [...within].sort((a, b) => a - b), "the bar never goes back");
+    const of = (prefix: string) => reports.filter((r) => r.message.startsWith(prefix)).map((r) => r.within);
+    assert.ok(of("Matching capture times").every((w) => w <= 0.25));
+    const lookup = of("Comparing against libraries");
+    assert.ok(lookup.length > 0);
+    assert.ok(lookup.every((w) => w > 0.25 && w <= 0.5), "the lookup fills its own quarter, after the capture pass");
+  });
+});
+
+describe("a catalog Lightroom changes after it was indexed", () => {
+  // Lightroom syncing photos down from its cloud: they land in the catalog
+  // under a sync folder of their own, renamed "-2" where that folder already
+  // held an older frame of the same name. The card was indexed before the
+  // sync, so the index has never heard of them.
+  const catalog = () => path.join(tmp, "synced.lrcat");
+  const config = (): AppConfig => {
+    const lib = defaultLibrary({ path: catalog(), key: "catsynced", label: "Synced", kind: "lightroom" });
+    return { ...defaultConfig(), setupComplete: true, rule: "catsynced", libraries: [lib] };
+  };
+  const identity = (f: (typeof FRAMES)[number]) => ({ captureTime: `${f.iso}.412`, cameraModel: "Canon EOS R5" });
+  const root = () => library.split(path.sep).join("/");
+  const stages = (progress: Array<{ stage?: string }>) => new Set(progress.map((p) => p.stage));
+
+  let result: ScanResult;
+  let progress: Array<{ stage?: string }>;
+
+  before(async () => {
+    writeCatalog(catalog(), { rootPath: root(), files: [{ ...entry(FRAMES[0]!), ...identity(FRAMES[0]!) }] });
+    await indexLibrary(db, config().libraries[0]!);
+
+    await fs.rm(catalog());
+    writeCatalog(catalog(), {
+      rootPath: root(),
+      files: [
+        { ...entry(FRAMES[0]!), ...identity(FRAMES[0]!) },
+        ...FRAMES.slice(1).map((f) => ({
+          pathFromRoot: "Lightroom Cloud Sync/",
+          baseName: `${f.name}-2`,
+          extension: "CR2",
+          originalFilename: `${f.name}-2.CR2`,
+          ...identity(f),
+        })),
+      ],
+    });
+    // Written after it was read, however coarse the clock.
+    const readAt = db.getLibrary("catsynced")!.last_indexed_at!;
+    await fs.utimes(catalog(), new Date(readAt + 1000), new Date(readAt + 1000));
+
+    progress = [];
+    result = await scanCard(db, config(), card, { label: "synced", onProgress: (p) => progress.push(p) });
+  });
+
+  test("is read again before the card is compared", () => {
+    assert.ok(stages(progress).has("catalogs"));
+  });
+
+  test("so the synced photos count, though Lightroom renamed them", () => {
+    assert.equal(result.verdict.blocked, 0);
+    const files = getScanFiles(db, result.scanId, { dir: CARD_DIR, recursive: true }).files;
+    const synced = files.find((f) => f.name === `${FRAMES[2]!.name}.CR2`);
+    assert.ok(synced);
+    assert.equal(synced.matches.catsynced?.reason, "same capture time and camera");
+  });
+
+  test("and is not read again while it stays the same", async () => {
+    const past = new Date(Date.now() - 60_000);
+    await fs.utimes(catalog(), past, past);
+    const again: Array<{ stage?: string }> = [];
+    await scanCard(db, config(), card, { label: "synced", onProgress: (p) => again.push(p) });
+    assert.ok(!stages(again).has("catalogs"));
+  });
+
+  test("a catalog never indexed at all is read before the scan", async () => {
+    const fresh = path.join(tmp, "fresh.lrcat");
+    writeCatalog(fresh, { rootPath: root(), files: FRAMES.map((f) => ({ ...entry(f), ...identity(f) })) });
+    const lib = defaultLibrary({ path: fresh, key: "catfresh", label: "Fresh", kind: "lightroom" });
+    const config: AppConfig = { ...defaultConfig(), setupComplete: true, rule: "catfresh", libraries: [lib] };
+    const scan = await scanCard(db, config, card);
+    assert.equal(scan.verdict.blocked, 0);
+  });
+});
+
+describe("a burst, with one frame of it imported", () => {
+  // A fast body takes dozens of frames in one second, and capture times are
+  // kept to the second. Every frame still has its own name, and the one that
+  // was imported must not clear the rest.
+  const BURST = ["A9304291", "A9304292", "A9304293"];
+  const SECOND = { exif: "2026:11:28 10:21:25", iso: "2026-11-28T10:21:25" };
+  let burstCard: string;
+  let result: ScanResult;
+
+  const scanBurst = async (key: string, files: CatalogFile[], cardDir: string) => {
+    const catalog = path.join(tmp, `${key}.lrcat`);
+    writeCatalog(catalog, { rootPath: library.split(path.sep).join("/"), files });
+    const lib = defaultLibrary({ path: catalog, key, label: key, kind: "lightroom" });
+    const config: AppConfig = { ...defaultConfig(), setupComplete: true, rule: key, libraries: [lib] };
+    return scanCard(db, config, cardDir);
+  };
+  const frameNamed = (scan: ScanResult, name: string) =>
+    getScanFiles(db, scan.scanId, { dir: CARD_DIR, recursive: true }).files.find((f) => f.name === `${name}.ARW`);
+
+  before(async () => {
+    burstCard = path.join(tmp, "burst-card");
+    await fs.mkdir(path.join(burstCard, ...CARD_DIR.split("/")), { recursive: true });
+    for (const [i, name] of BURST.entries()) {
+      const bytes = buildJpegWithExif({ make: "SONY", model: "ILCE-9M3", dateTimeOriginal: SECOND.exif }, 50_000 + i, 40 + i);
+      await fs.writeFile(path.join(burstCard, ...CARD_DIR.split("/"), `${name}.ARW`), bytes);
+    }
+    result = await scanBurst(
+      "catburst",
+      [{
+        pathFromRoot: "2026/11-28-2026/",
+        baseName: BURST[1]!,
+        extension: "ARW",
+        originalFilename: `${BURST[1]}.ARW`,
+        captureTime: `${SECOND.iso}.250`,
+        cameraModel: "ILCE-9M3",
+      }],
+      burstCard,
+    );
+  });
+
+  test("clears that frame", () => {
+    assert.equal(frameNamed(result, BURST[1]!)?.satisfied, true);
+  });
+
+  test("and not the frames either side of it, though they share its second", () => {
+    assert.equal(frameNamed(result, BURST[0]!)?.satisfied, false);
+    assert.equal(frameNamed(result, BURST[2]!)?.satisfied, false);
+    assert.equal(result.verdict.blocked, 2);
+  });
+
+  test("a lone frame renamed with no record of its old name still matches", async () => {
+    const loneCard = path.join(tmp, "lone-card");
+    await fs.mkdir(path.join(loneCard, ...CARD_DIR.split("/")), { recursive: true });
+    const bytes = buildJpegWithExif({ make: "SONY", model: "ILCE-9M3", dateTimeOriginal: SECOND.exif }, 50_000, 40);
+    await fs.writeFile(path.join(loneCard, ...CARD_DIR.split("/"), `${BURST[0]}.ARW`), bytes);
+    const scan = await scanBurst(
+      "catlone",
+      [{
+        pathFromRoot: "2026/renamed/",
+        baseName: "Lighthouse at dawn",
+        extension: "ARW",
+        captureTime: `${SECOND.iso}.250`,
+        cameraModel: "ILCE-9M3",
+      }],
+      loneCard,
+    );
+    assert.equal(scan.verdict.blocked, 0);
+  });
+});
+
 describe("a catalog holding a different shoot with the same filenames", () => {
   test("does not clear the card", async () => {
     // Camera counters repeat. A catalog entry with the same name but another

@@ -1,4 +1,6 @@
+import fs from "node:fs/promises";
 import type { Db } from "../core/db.ts";
+import { normPath } from "../core/paths.ts";
 import { keyProblem, type AppConfig, type LibraryConfig } from "../core/config.ts";
 import { renameInRule } from "../core/rules.ts";
 import { indexFolderLibrary } from "./folder.ts";
@@ -75,6 +77,47 @@ export async function indexLibrary(
   }
 
   return stats;
+}
+
+/**
+ * When Lightroom last wrote to a catalog, or null if it cannot be reached.
+ *
+ * A catalog open in Lightroom takes its writes in the -wal beside it, and the
+ * .lrcat itself may not change until Lightroom checkpoints or closes, so the
+ * later of the two is the answer.
+ */
+async function catalogWrittenAt(catalog: string): Promise<number | null> {
+  let latest: number | null = null;
+  for (const file of [catalog, `${catalog}-wal`]) {
+    const stat = await fs.stat(file).catch(() => null);
+    if (stat && (latest === null || stat.mtimeMs > latest)) latest = stat.mtimeMs;
+  }
+  return latest;
+}
+
+/**
+ * The enabled Lightroom catalogs that have changed since they were last read.
+ *
+ * A folder library is walked, so it can only be as stale as the last walk. A
+ * catalog changes underneath the index with no one asking: Lightroom syncs
+ * photos down from the cloud into it, imports into it, moves files around in
+ * it. A scan against the old index calls those photos missing, and an import
+ * from that scan copies them in a second time. So a scan re-reads any catalog
+ * that has been written to since — a few seconds, against a duplicate import.
+ *
+ * A catalog that cannot be reached is left out: there is nothing newer to read,
+ * and the scan carries on with what the index already has, as it always has.
+ */
+export async function changedCatalogs(db: Db, config: AppConfig): Promise<LibraryConfig[]> {
+  const changed: LibraryConfig[] = [];
+  for (const lib of config.libraries) {
+    if (lib.kind !== "lightroom" || !lib.enabled) continue;
+    const writtenAt = await catalogWrittenAt(normPath(lib.path));
+    if (writtenAt === null) continue;
+    const readAt = db.getLibrary(lib.key)?.last_indexed_at ?? null;
+    if (readAt === null || writtenAt > readAt) changed.push(lib);
+  }
+  return changed;
 }
 
 export interface LibrarySummary {

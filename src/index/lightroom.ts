@@ -164,6 +164,11 @@ export async function indexLightroomLibrary(
   // finds nothing new. Said, so the banner is not left on "Starting".
   options.onProgress?.({ phase: "copying-catalog", directories: 0, files: 0, skippedDirectories: 0 });
 
+  // The index holds the catalog as it was when copied, not when reading it
+  // finished. Recorded as the time it was read, so anything Lightroom writes
+  // after the copy — even while this run is still going — is newer than it
+  // and gets read next time (see changedCatalogs).
+  const copiedAt = Date.now();
   const copy = await copyCatalog(source);
   let cat: DatabaseSync;
   try {
@@ -323,7 +328,7 @@ export async function indexLightroomLibrary(
 
   db.prep("UPDATE library SET run = ?, last_indexed_at = ?, stats = ? WHERE id = ?").run(
     run,
-    Date.now(),
+    copiedAt,
     JSON.stringify(stats),
     row.id,
   );

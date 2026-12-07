@@ -541,6 +541,7 @@ export async function handleApi(
             report({
               ...withPhase(p.stage),
               ...(p.counts === false ? { counts: false } : {}),
+              ...(p.within === undefined ? {} : { within: p.within }),
               message: p.message,
               done: p.done,
               total: p.total,

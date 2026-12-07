@@ -1022,7 +1022,14 @@ export async function importFromScan(
           phase: "rechecking",
           stage: "recheck",
           within: (p.stage
-            ? stages.update({ phase: p.stage, ...(p.counts === false ? {} : { done: p.done, total: p.total }) })
+            ? stages.update({
+                phase: p.stage,
+                ...(p.within !== undefined
+                  ? { within: p.within }
+                  : p.counts === false
+                    ? {}
+                    : { done: p.done, total: p.total }),
+              })
             : stages.state()
           ).overall,
           message: p.message,
