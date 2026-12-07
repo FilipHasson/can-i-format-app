@@ -51,9 +51,24 @@ export type ScanStage = (typeof SCAN_STAGES)[number]["key"];
  * it moves the bar into "verify" without filling it. The closing report
  * belongs to no stage: saving is not verifying.
  */
+
+/**
+ * The passes that make up "compare", in the order the matcher runs them. Each
+ * counts its own work from zero, so each gets an equal share of the segment —
+ * shown as one count, a fast first pass filled the segment and a slow second
+ * one sat underneath it, holding the bar still for most of a minute.
+ */
+const COMPARE_STEPS: Phase[] = [
+  { key: "capture", label: "Match capture times" },
+  { key: "lookup", label: "Compare names and sizes" },
+  { key: "relookup", label: "Compare again with catalog sizes" },
+  { key: "catalog-copies", label: "Check catalog copies are there" },
+];
 const MATCH_STAGES: Record<MatchProgress["phase"], { stage?: ScanStage; counts?: boolean }> = {
   capture: { stage: "compare" },
   lookup: { stage: "compare" },
+  relookup: { stage: "compare" },
+  "catalog-copies": { stage: "compare" },
   metadata: { stage: "library" },
   collecting: { stage: "verify", counts: false },
   hashing: { stage: "verify" },
@@ -257,17 +272,25 @@ export async function scanCard(
     throw new Error("No enabled libraries have been indexed yet.");
   }
 
+  const compare = new PhaseTracker(COMPARE_STEPS);
   const summary = await matcher.run(files, {
     ...(options.signal ? { signal: options.signal } : {}),
     onProgress: (p) =>
       options.onProgress?.({
         phase: "matching",
         ...MATCH_STAGES[p.phase],
+        ...(MATCH_STAGES[p.phase].stage === "compare"
+          ? { within: compare.update({ phase: p.phase, done: p.done, total: p.total }).overall }
+          : {}),
         message:
           p.phase === "capture"
             ? `Matching capture times — ${p.done.toLocaleString()} / ${p.total.toLocaleString()}`
             : p.phase === "lookup"
             ? `Comparing against libraries — ${p.done.toLocaleString()} / ${p.total.toLocaleString()}`
+            : p.phase === "relookup"
+            ? `Comparing again with catalog file sizes — ${p.done.toLocaleString()} / ${p.total.toLocaleString()}`
+            : p.phase === "catalog-copies"
+            ? `Checking catalog copies are still there — ${p.done.toLocaleString()} / ${p.total.toLocaleString()}`
             : p.phase === "metadata"
               ? `Checking library capture metadata — ${p.done.toLocaleString()} / ${p.total.toLocaleString()}`
               : p.phase === "collecting"

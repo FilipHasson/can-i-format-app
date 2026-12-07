@@ -15,7 +15,7 @@ import { tryFullHash, tryQuickHash } from "../core/hash.ts";
 import { joinPath, stemOf } from "../core/paths.ts";
 import fs from "node:fs/promises";
 import { pool, IO_CONCURRENCY } from "../core/pool.ts";
-import { Heartbeat } from "../core/heartbeat.ts";
+import { Heartbeat, letProgressOut } from "../core/heartbeat.ts";
 
 /**
  * Deciding whether a card file already lives in a library.
@@ -173,7 +173,7 @@ function nameAndSizeMatch(
 }
 
 export interface MatchProgress {
-  phase: "lookup" | "capture" | "metadata" | "collecting" | "hashing" | "done";
+  phase: "capture" | "lookup" | "relookup" | "catalog-copies" | "metadata" | "collecting" | "hashing" | "done";
   done: number;
   total: number;
   /** Media covered by the phases that open files. Zero for indexed lookups. */
@@ -370,9 +370,14 @@ export class Matcher {
    * files up by capture time on a different index and never consults this list.
    */
   #byStem(libraryId: number, stem: string, size: number, ext: string): CandidateRow[] {
+    // Two indexed lookups joined, not one OR: SQLite will not use two indexes
+    // for "stem = ? OR orig_stem = ?" and reads the whole library instead,
+    // which on a 185,000-file catalog was 30 ms for every file on the card.
     return this.#db.allAs<CandidateRow>(
       `SELECT ${CANDIDATE_COLUMNS} FROM entry e JOIN directory d ON d.id = e.dir_id
-        WHERE e.library_id = ? AND (e.stem = ? OR e.orig_stem = ?) AND e.present = 1
+        WHERE e.id IN (SELECT id FROM entry WHERE library_id = ? AND stem = ?
+                       UNION SELECT id FROM entry WHERE library_id = ? AND orig_stem = ?)
+          AND e.present = 1
         ORDER BY CASE WHEN e.captured_at IS NULL THEN 1 ELSE 0 END DESC,
                  CASE WHEN e.size = ? THEN 1 ELSE 0 END DESC,
                  CASE WHEN e.ext = ? THEN 1 ELSE 0 END DESC,
@@ -380,6 +385,7 @@ export class Matcher {
         LIMIT ?`,
       libraryId,
       stem,
+      libraryId,
       stem,
       size,
       ext,
@@ -525,6 +531,8 @@ export class Matcher {
       );
     }
     options.onProgress?.({ phase: "lookup", done: verdicts.length, total: verdicts.length });
+    // What comes next runs without awaiting; let this report out first.
+    await letProgressOut();
 
     this.#settle(verdicts);
 
@@ -729,7 +737,7 @@ export class Matcher {
     }
     if (candidates.length === 0) return;
 
-    options.onProgress?.({ phase: "lookup", done: 0, total: candidates.length });
+    options.onProgress?.({ phase: "catalog-copies", done: 0, total: candidates.length });
     const heartbeat = new Heartbeat();
     let done = 0;
     const gone: Candidate[] = [];
@@ -739,7 +747,7 @@ export class Matcher {
       if (options.signal?.aborted) throw new DOMException("Scan aborted", "AbortError");
       done++;
       await heartbeat.beat(() =>
-        options.onProgress?.({ phase: "lookup", done, total: candidates.length }),
+        options.onProgress?.({ phase: "catalog-copies", done, total: candidates.length }),
       );
 
       if (await exists(candidate.path)) continue;
@@ -785,7 +793,7 @@ export class Matcher {
       if (options.signal?.aborted) throw new DOMException("Scan aborted", "AbortError");
       done++;
       await heartbeat.beat(() =>
-        options.onProgress?.({ phase: "lookup", done, total: verdicts.length }),
+        options.onProgress?.({ phase: "relookup", done, total: verdicts.length }),
       );
 
       const file = verdict.file;

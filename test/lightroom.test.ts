@@ -159,6 +159,35 @@ describe("a catalog whose files are not on this machine", () => {
   });
 });
 
+describe("the compare stage of the bar", () => {
+  // Each of the matcher's passes counts the card from zero. Measured as one
+  // count, a quick first pass filled the stage and the slow one after it sat
+  // underneath, holding the bar still near the end of "compare" for a minute.
+  test("gives each pass its own share, so a later pass moves the bar", async () => {
+    const catalog = path.join(tmp, "bar.lrcat");
+    writeCatalog(catalog, {
+      rootPath: library.split(path.sep).join("/"),
+      files: FRAMES.map((f) => ({ ...entry(f), captureTime: f.iso, cameraModel: "Canon EOS R5" })),
+    });
+    const lib = defaultLibrary({ path: catalog, key: "catbar", label: "Bar", kind: "lightroom" });
+    const config: AppConfig = { ...defaultConfig(), setupComplete: true, rule: "catbar", libraries: [lib] };
+    const reports: Array<{ message: string; within: number }> = [];
+    await scanCard(db, config, card, {
+      onProgress: (p) => {
+        if (p.stage === "compare" && p.within !== undefined) reports.push({ message: p.message, within: p.within });
+      },
+    });
+
+    const within = reports.map((r) => r.within);
+    assert.deepEqual(within, [...within].sort((a, b) => a - b), "the bar never goes back");
+    const of = (prefix: string) => reports.filter((r) => r.message.startsWith(prefix)).map((r) => r.within);
+    assert.ok(of("Matching capture times").every((w) => w <= 0.25));
+    const lookup = of("Comparing against libraries");
+    assert.ok(lookup.length > 0);
+    assert.ok(lookup.every((w) => w > 0.25 && w <= 0.5), "the lookup fills its own quarter, after the capture pass");
+  });
+});
+
 describe("a catalog Lightroom changes after it was indexed", () => {
   // Lightroom syncing photos down from its cloud: they land in the catalog
   // under a sync folder of their own, renamed "-2" where that folder already
